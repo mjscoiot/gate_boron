@@ -11,11 +11,13 @@
 #include "BeaconScanner.h"
 
 // Let Device OS manage the connection to the Particle Cloud
+//STARTUP(Cellular.setCredentials("super")); 
 SYSTEM_MODE(AUTOMATIC);
+//SYSTEM_MODE(MANUAL);
 
 // Show system, cloud connectivity, and application logs over USB
 // View logs with CLI using 'particle serial monitor --follow'
-SerialLogHandler logHandler(LOG_LEVEL_INFO);
+SerialLogHandler logHandler(LOG_LEVEL_TRACE);
 
 //load wiegand library for keycards
 //below was wiegand.h
@@ -229,9 +231,17 @@ bool WIEGAND::DoWiegandConversion ()
 // END WIEGAND IMPORTED CODE LIBRARY -----------------------------------------------------------------------------------------------------------------
 WIEGAND wg;
 
+//keypad code buffer - holds last 4 digits, published when # is pressed
+#define KEYPAD_BUF_LEN 4
+//# key value after translateEnterEscapeKeyPress(): raw 0x0A -> 27 (ESC).
+//If your keypad sends # as raw 0x0B, change this to 13 (ENTER).
+#define KEYPAD_SUBMIT_KEY 27
+char keypadBuf[KEYPAD_BUF_LEN + 1] = "";
+int keypadLen = 0;
+
 //beaconscanner items
 //unsigned long scannedTime = 0;
-int lastpub_pkg = System.millis(); //minute of last publish
+unsigned long lastpub_pkg = millis(); //ms of last package box publish
 String pkgboxstatus = "Unknown";
 BleAddress pkgboxbeacon("DD:88:00:00:0B:3B", BleAddressType::PUBLIC);
 
@@ -243,9 +253,20 @@ int gatebool = true; //gate position as 0/1 (0=closed, 1=open)
 int alarmstate = 0; //state of alarm on last run
 int held_open = 0; //stores whether gate open button is being held down;
 int return_code;
-int curtime; //current time in minutes, min publish for gate position every 5 mins
-int lastpub = System.millis(); //ms of last publish
-int holdend = System.millis(); //ms when to close held gate
+//all times are unsigned ms from millis(); always compare as (now - start) >= interval
+//so comparisons stay correct when millis() wraps (~49.7 days)
+unsigned long curtime; //current time in ms
+unsigned long lastpub = millis(); //ms of last scheduled publish
+unsigned long holdstart = 0; //ms when gate hold-open began
+unsigned long holdduration = 0; //ms to hold gate open
+
+//begin holding the gate open for the given duration
+void startHoldOpen(unsigned long durationMs) {
+  digitalWrite(7,HIGH);
+  held_open = 1;
+  holdstart = millis();
+  holdduration = durationMs;
+}
 
 //remote reset code
 #define DELAY_BEFORE_REBOOT 2000
@@ -267,27 +288,19 @@ int gate_command(String rec_command)
   }
   //hold open commands of different lengths
   if (command == "hold_open_30m") {
-      digitalWrite(7,HIGH);
-      held_open = 1;
-      holdend = System.millis() + 30*60*1000;
+      startHoldOpen(30UL*60*1000);
       return_code = 2;
   } //30 minutes
   if (command == "hold_open_1hr") {
-      digitalWrite(7,HIGH);
-      held_open = 1;
-      holdend = System.millis() + 60*60*1000;
+      startHoldOpen(60UL*60*1000);
       return_code = 2;
   } //1 hour
   if (command == "hold_open_4hr") {
-      digitalWrite(7,HIGH);
-      held_open = 1;
-      holdend = System.millis() + 4*60*60*1000;
+      startHoldOpen(4UL*60*60*1000);
       return_code = 2;
   } //4 hours
   if (command == "hold_open_8hr") {
-      digitalWrite(7,HIGH);
-      held_open = 1;
-      holdend = System.millis() + 8*60*60*1000;
+      startHoldOpen(8UL*60*60*1000);
       return_code = 2;
   } //8 hours
   //close immediately
@@ -314,6 +327,22 @@ int cloudResetFunction(String command) {
 
 // setup() runs once, when the device is first turned on.
 void setup() {
+    // delay(5000); // Wait for serial to connect if you are watching
+    //Comment this cell troubleshooting off later
+    // Log.info("Turning modem radio OFF...");
+    // Cellular.command("AT+CFUN=0\r\n");
+    // delay(2000);
+
+    // Log.info("Setting correct MNO Profile 201...");
+    // Cellular.command("AT+UMNOPROF=201\r\n");
+    // delay(2000);
+
+    // Log.info("Resetting Modem NVRAM and rebooting cellular module...");
+    // Cellular.command("AT+CFUN=15\r\n");
+    // delay(5000);
+    
+    // Log.info("Modem configured! Re-enabling normal operations.");
+
     // Put initialization like pinMode and begin functions here.
     pinMode(5,OUTPUT); //close relay
     pinMode(7,OUTPUT); //open relay
@@ -335,7 +364,7 @@ void setup() {
 // loop() runs over and over again, as quickly as it can execute.
 void loop() {
   // The core of your code will likely live here.
-  curtime = System.millis();
+  curtime = millis();
 
   // handling open/closed indication
   prevpos = gatebool;
@@ -343,7 +372,7 @@ void loop() {
   //manage held open gate
   if (held_open == 1 && gatebool) {
     //gate is in held open mode and gate is open (true)
-    if (curtime >= holdend) {
+    if (curtime - holdstart >= holdduration) {
       //close da gate!
       int autoclose = gate_command("close");
     }
@@ -367,22 +396,27 @@ void loop() {
   }
   
   //handling alarm indication
+  //publish only on a change of alarm state
   if (digitalRead(15)==1 && alarmstate==0) {
       //hard shutdown of main board
       Particle.publish("hgalarm","1");
-  } 
+      alarmstate = 1;
+  }
   if (digitalRead(15)==0 && alarmstate==1) {
       //clear alarm
       Particle.publish("hgalarm","0");
+      alarmstate = 0;
   }
-  
+
   //scheduled publishes
-  if (curtime-lastpub>=1000*60*5) {
+  if (curtime - lastpub >= 5UL*60*1000) {
     //time based publish (heartbeat)
     Particle.publish("hgpos",gatepos);
-    //publish remaining hold time
+    //publish remaining hold time in minutes
     if (held_open == 1) {
-      Particle.publish("hgholdremain",String(((holdend - curtime)/(1000*60))));
+      unsigned long elapsed = curtime - holdstart;
+      unsigned long remaining = (elapsed < holdduration) ? (holdduration - elapsed) : 0;
+      Particle.publish("hgholdremain",String(remaining/(60UL*1000)));
     }
     //package box status when clear
     Particle.publish("packagebox",pkgboxstatus);
@@ -399,13 +433,34 @@ void loop() {
   //wiegand read - pass for records
   if(wg.available())
   {
-      //   Serial.print("Wiegand HEX = ");
-      //   Serial.print(wg.getCode(),HEX);
-      //   Serial.print(", DECIMAL = ");
-      //   Serial.print(wg.getCode());
-      //   Serial.print(", Type W");
-      //   Serial.println(wg.getWiegandType()); 
-      Particle.publish("keypad", String(wg.getCode()));   
+      unsigned long code = wg.getCode();
+      int wgType = wg.getWiegandType();
+      Log.trace("Wiegand code=%lu type=W%d", code, wgType);
+
+      if (wgType == 4 || wgType == 8) {
+        //single keypress from keypad
+        if (code <= 9) {
+          //digit: append to rolling buffer, dropping the oldest digit when full
+          if (keypadLen < KEYPAD_BUF_LEN) {
+            keypadBuf[keypadLen++] = '0' + code;
+          } else {
+            memmove(keypadBuf, keypadBuf + 1, KEYPAD_BUF_LEN - 1);
+            keypadBuf[KEYPAD_BUF_LEN - 1] = '0' + code;
+          }
+          keypadBuf[keypadLen] = '\0';
+        } else if (code == KEYPAD_SUBMIT_KEY) {
+          //# pressed: send buffered code (if any) and clear buffer
+          if (keypadLen > 0) {
+            Particle.publish("keypad", keypadBuf);
+          }
+          keypadLen = 0;
+          keypadBuf[0] = '\0';
+        }
+        //any other key (e.g. *) is ignored
+      } else {
+        //26/34-bit card read: publish full card ID immediately
+        Particle.publish("keypad", String(code));
+      }
   }
   //BLE beacon scan
   Scanner.loop();
@@ -419,9 +474,9 @@ void loop() {
         if (strcmp(beacon.getUuid(),"7777772E-6B6B-6D63-6E2E-636F6D000002") == 0) {
           //found the motion UUID
           pkgboxstatus = "Detected";
-          if (System.millis() - lastpub_pkg >= 1000*60) {
+          if (millis() - lastpub_pkg >= 60UL*1000) {
             Particle.publish("packagebox",pkgboxstatus);
-            lastpub_pkg = System.millis();
+            lastpub_pkg = millis();
           }
         } else if (strcmp(beacon.getUuid(),"426C7565-4368-6172-6D42-6561636F6E73") == 0) {
           //found standard state, wait on scheduled publish interval

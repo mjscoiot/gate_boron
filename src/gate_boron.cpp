@@ -148,10 +148,10 @@ unsigned long WIEGAND::GetCardId (volatile unsigned long *codehigh, volatile uns
 
 char translateEnterEscapeKeyPress(char originalKeyPress) {
     switch(originalKeyPress) {
-        case 0x0b:        // 11 or * key
+        case 0x0b:        // 11 - # key on most keypads
             return 0x0d;  // 13 or ASCII ENTER
 
-        case 0x0a:        // 10 or # key
+        case 0x0a:        // 10 - * key on most keypads
             return 0x1b;  // 27 or ASCII ESCAPE
 
         default:
@@ -233,9 +233,10 @@ WIEGAND wg;
 
 //keypad code buffer - holds last 4 digits, published when # is pressed
 #define KEYPAD_BUF_LEN 4
-//# key value after translateEnterEscapeKeyPress(): raw 0x0A -> 27 (ESC).
-//If your keypad sends # as raw 0x0B, change this to 13 (ENTER).
-#define KEYPAD_SUBMIT_KEY 27
+//# key value after translateEnterEscapeKeyPress(): raw 0x0B -> 13 (ENTER).
+//(* key is raw 0x0A -> 27 and is ignored.)
+#define KEYPAD_SUBMIT_KEY 13
+#define KEYPAD_IGNORE_KEY 27
 char keypadBuf[KEYPAD_BUF_LEN + 1] = "";
 int keypadLen = 0;
 
@@ -455,8 +456,11 @@ void loop() {
           }
           keypadLen = 0;
           keypadBuf[0] = '\0';
+        } else if (code != KEYPAD_IGNORE_KEY) {
+          //unexpected key value - publish it so the correct # code can be identified
+          Particle.publish("keypad_unknown", String(code));
         }
-        //any other key (e.g. *) is ignored
+        //* key is ignored
       } else {
         //26/34-bit card read: publish full card ID immediately
         Particle.publish("keypad", String(code));

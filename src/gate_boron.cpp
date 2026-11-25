@@ -36,7 +36,10 @@ private:
 	static void ReadD1();
 	static bool DoWiegandConversion ();
 	static unsigned long GetCardId (volatile unsigned long *codehigh, volatile unsigned long *codelow, char bitlength);
-	
+	static void CheckBitTiming();
+
+	static volatile unsigned long 	_lastBitMicros;
+	static volatile bool			_noisyFrame;
 	static volatile unsigned long 	_cardTempHigh;
 	static volatile unsigned long 	_cardTemp;
 	static volatile unsigned long 	_lastWiegand;
@@ -46,6 +49,13 @@ private:
 };
 
 //#include "wiegand.h" --- below was wiegand.cpp
+
+//Noise filter: the Wiegand spec puts bits at least 200us apart (typically 1-2ms).
+//Any frame with two bits closer together than this is treated as noise and discarded.
+#define WIEGAND_MIN_BIT_INTERVAL_US 150
+
+volatile unsigned long WIEGAND::_lastBitMicros=0;
+volatile bool WIEGAND::_noisyFrame=false;
 volatile unsigned long WIEGAND::_cardTempHigh=0;
 volatile unsigned long WIEGAND::_cardTemp=0;
 volatile unsigned long WIEGAND::_lastWiegand=0;
@@ -95,8 +105,19 @@ void WIEGAND::begin(int pinD0, int pinIntD0, int pinD1, int pinIntD1)
 	attachInterrupt(pinIntD1, ReadD1, FALLING);	// Hardware interrupt - high to low pulse
 }
 
+//called at the start of each bit interrupt: flag the frame as noise if this bit
+//arrived too soon after the previous one
+void WIEGAND::CheckBitTiming()
+{
+	unsigned long now = micros();
+	if (_bitCount > 0 && (now - _lastBitMicros) < WIEGAND_MIN_BIT_INTERVAL_US)
+		_noisyFrame = true;
+	_lastBitMicros = now;
+}
+
 void WIEGAND::ReadD0 ()
 {
+	CheckBitTiming();
 	_bitCount++;				// Increament bit count for Interrupt connected to D0
 	if (_bitCount>31)			// If bit count more than 31, process high bits
 	{
@@ -113,6 +134,7 @@ void WIEGAND::ReadD0 ()
 
 void WIEGAND::ReadD1()
 {
+	CheckBitTiming();
 	_bitCount ++;				// Increment bit count for Interrupt connected to D1
 	if (_bitCount>31)			// If bit count more than 31, process high bits
 	{
@@ -166,6 +188,15 @@ bool WIEGAND::DoWiegandConversion ()
 	
 	if ((sysTick - _lastWiegand) > 25)								// if no more signal coming through after 25ms
 	{
+		if (_noisyFrame)			// bits arrived faster than a real reader sends them - discard as noise
+		{
+			_noisyFrame = false;
+			_lastWiegand = sysTick;
+			_bitCount = 0;
+			_cardTemp = 0;
+			_cardTempHigh = 0;
+			return false;
+		}
 		if ((_bitCount==26) || (_bitCount==34) || (_bitCount==8) || (_bitCount==4)) 	// bitCount for keypress=4 or 8, Wiegand 26=26, Wiegand 34=34
 		{
 			_cardTemp >>= 1;			// shift right 1 bit to get back the real value - interrupt done 1 left shift in advance
@@ -450,8 +481,8 @@ void loop() {
           }
           keypadBuf[keypadLen] = '\0';
         } else if (code == KEYPAD_SUBMIT_KEY) {
-          //# pressed: send buffered code (if any) and clear buffer
-          if (keypadLen > 0) {
+          //# pressed: send buffered code only if it is a full 4 digits, then clear buffer
+          if (keypadLen == KEYPAD_BUF_LEN) {
             Particle.publish("keypad", keypadBuf);
           }
           keypadLen = 0;

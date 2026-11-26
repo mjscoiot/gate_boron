@@ -320,6 +320,28 @@ unsigned long keypadUnknownLast = 0; //most recent such value
 unsigned long lastGlitchCount = 0; //glitch total at last heartbeat
 unsigned long lastNoiseFrameCount = 0; //noise frame total at last heartbeat
 
+//rate limit for "keypad" publishes: at most KEYPAD_PUB_LIMIT in any rolling hour
+#define KEYPAD_PUB_LIMIT 6
+#define KEYPAD_PUB_WINDOW_MS (60UL*60*1000)
+unsigned long keypadPubTimes[KEYPAD_PUB_LIMIT]; //ms of recent keypad publishes (ring buffer)
+int keypadPubFilled = 0; //slots used so far (until the buffer is full)
+int keypadPubNext = 0; //next slot to write; once full this is the oldest publish
+unsigned long keypadDroppedCount = 0; //keypad publishes dropped by the limit this interval
+
+//publish a keypad event unless KEYPAD_PUB_LIMIT have already been sent in the last hour
+bool publishKeypad(const char* data) {
+  unsigned long now = millis();
+  if (keypadPubFilled == KEYPAD_PUB_LIMIT && now - keypadPubTimes[keypadPubNext] < KEYPAD_PUB_WINDOW_MS) {
+    keypadDroppedCount++;
+    return false;
+  }
+  keypadPubTimes[keypadPubNext] = now;
+  keypadPubNext = (keypadPubNext + 1) % KEYPAD_PUB_LIMIT;
+  if (keypadPubFilled < KEYPAD_PUB_LIMIT) keypadPubFilled++;
+  Particle.publish("keypad", data);
+  return true;
+}
+
 //beaconscanner items
 //unsigned long scannedTime = 0;
 unsigned long lastpub_pkg = millis(); //ms of last package box publish
@@ -507,10 +529,11 @@ void loop() {
     unsigned long noiseFrames = wg.getNoiseFrameCount();
     unsigned long newGlitches = glitches - lastGlitchCount;
     unsigned long newNoiseFrames = noiseFrames - lastNoiseFrameCount;
-    if (newGlitches > 0 || newNoiseFrames > 0 || keypadUnknownCount > 0) {
-      Particle.publish("keypad_noise", String::format("glitches=%lu frames=%lu unknown=%lu last=%lu",
-        newGlitches, newNoiseFrames, keypadUnknownCount, keypadUnknownLast));
+    if (newGlitches > 0 || newNoiseFrames > 0 || keypadUnknownCount > 0 || keypadDroppedCount > 0) {
+      Particle.publish("keypad_noise", String::format("glitches=%lu frames=%lu unknown=%lu last=%lu dropped=%lu",
+        newGlitches, newNoiseFrames, keypadUnknownCount, keypadUnknownLast, keypadDroppedCount));
     }
+    keypadDroppedCount = 0;
     lastGlitchCount = glitches;
     lastNoiseFrameCount = noiseFrames;
     keypadUnknownCount = 0;
@@ -544,7 +567,7 @@ void loop() {
         } else if (code == KEYPAD_SUBMIT_KEY) {
           //# pressed: send buffered code only if it is a full 4 digits, then clear buffer
           if (keypadLen == KEYPAD_BUF_LEN) {
-            Particle.publish("keypad", keypadBuf);
+            publishKeypad(keypadBuf);
           }
           keypadLen = 0;
           keypadBuf[0] = '\0';
@@ -557,7 +580,7 @@ void loop() {
         //* key is ignored
       } else {
         //26/34-bit card read: publish full card ID immediately
-        Particle.publish("keypad", String(code));
+        publishKeypad(String(code).c_str());
       }
   }
   //BLE beacon scan

@@ -30,14 +30,21 @@ public:
 	bool available();
 	unsigned long getCode();
 	int getWiegandType();
-	
+	unsigned long getGlitchCount();		// edges rejected as too short to be real bits
+	unsigned long getNoiseFrameCount();	// frames rejected for bits arriving too close together
+
 private:
 	static void ReadD0();
 	static void ReadD1();
 	static bool DoWiegandConversion ();
 	static unsigned long GetCardId (volatile unsigned long *codehigh, volatile unsigned long *codelow, char bitlength);
 	static void CheckBitTiming();
+	static bool IsGlitch(int pin);
 
+	static int						_pinD0;
+	static int						_pinD1;
+	static volatile unsigned long 	_glitchCount;
+	static volatile unsigned long 	_noiseFrameCount;
 	static volatile unsigned long 	_lastBitMicros;
 	static volatile bool			_noisyFrame;
 	static volatile unsigned long 	_cardTempHigh;
@@ -54,6 +61,15 @@ private:
 //Any frame with two bits closer together than this is treated as noise and discarded.
 #define WIEGAND_MIN_BIT_INTERVAL_US 150
 
+//Glitch filter: a real Wiegand bit holds the line low for 20-100us (typically ~50us).
+//After each falling edge, wait this long and confirm the line is still low; if it has
+//already gone high again, the edge was a noise spike and is ignored.
+#define WIEGAND_GLITCH_CHECK_US 5
+
+int WIEGAND::_pinD0=D2;
+int WIEGAND::_pinD1=D3;
+volatile unsigned long WIEGAND::_glitchCount=0;
+volatile unsigned long WIEGAND::_noiseFrameCount=0;
 volatile unsigned long WIEGAND::_lastBitMicros=0;
 volatile bool WIEGAND::_noisyFrame=false;
 volatile unsigned long WIEGAND::_cardTempHigh=0;
@@ -77,6 +93,16 @@ int WIEGAND::getWiegandType()
 	return _wiegandType;
 }
 
+unsigned long WIEGAND::getGlitchCount()
+{
+	return _glitchCount;
+}
+
+unsigned long WIEGAND::getNoiseFrameCount()
+{
+	return _noiseFrameCount;
+}
+
 bool WIEGAND::available()
 {
 	bool ret;
@@ -98,7 +124,9 @@ void WIEGAND::begin(int pinD0, int pinIntD0, int pinD1, int pinIntD1)
 	_cardTemp = 0;
 	_code = 0;
 	_wiegandType = 0;
-	_bitCount = 0;  
+	_bitCount = 0;
+	_pinD0 = pinD0;
+	_pinD1 = pinD1;
 	pinMode(pinD0, INPUT);					// Set D0 pin as input
 	pinMode(pinD1, INPUT);					// Set D1 pin as input
 	attachInterrupt(pinIntD0, ReadD0, FALLING);	// Hardware interrupt - high to low pulse
@@ -115,8 +143,22 @@ void WIEGAND::CheckBitTiming()
 	_lastBitMicros = now;
 }
 
+//called at the start of each bit interrupt: true if the line has already returned
+//high, meaning the edge was too short to be a real Wiegand bit
+bool WIEGAND::IsGlitch(int pin)
+{
+	delayMicroseconds(WIEGAND_GLITCH_CHECK_US);
+	if (pinReadFast(pin) != LOW)
+	{
+		_glitchCount++;
+		return true;
+	}
+	return false;
+}
+
 void WIEGAND::ReadD0 ()
 {
+	if (IsGlitch(_pinD0)) return;
 	CheckBitTiming();
 	_bitCount++;				// Increament bit count for Interrupt connected to D0
 	if (_bitCount>31)			// If bit count more than 31, process high bits
@@ -134,6 +176,7 @@ void WIEGAND::ReadD0 ()
 
 void WIEGAND::ReadD1()
 {
+	if (IsGlitch(_pinD1)) return;
 	CheckBitTiming();
 	_bitCount ++;				// Increment bit count for Interrupt connected to D1
 	if (_bitCount>31)			// If bit count more than 31, process high bits
@@ -191,6 +234,7 @@ bool WIEGAND::DoWiegandConversion ()
 		if (_noisyFrame)			// bits arrived faster than a real reader sends them - discard as noise
 		{
 			_noisyFrame = false;
+			_noiseFrameCount++;
 			_lastWiegand = sysTick;
 			_bitCount = 0;
 			_cardTemp = 0;
@@ -270,6 +314,11 @@ WIEGAND wg;
 #define KEYPAD_IGNORE_KEY 27
 char keypadBuf[KEYPAD_BUF_LEN + 1] = "";
 int keypadLen = 0;
+//keypad noise diagnostics, summarised in the 5 minute heartbeat as "keypad_noise"
+unsigned long keypadUnknownCount = 0; //non-digit, non-#, non-* key values this interval
+unsigned long keypadUnknownLast = 0; //most recent such value
+unsigned long lastGlitchCount = 0; //glitch total at last heartbeat
+unsigned long lastNoiseFrameCount = 0; //noise frame total at last heartbeat
 
 //beaconscanner items
 //unsigned long scannedTime = 0;
@@ -453,6 +502,18 @@ void loop() {
     //package box status when clear
     Particle.publish("packagebox",pkgboxstatus);
     pkgboxstatus = "Unknown"; //set to unknown after publish
+    //keypad noise summary for the last interval - only sent if something was seen
+    unsigned long glitches = wg.getGlitchCount();
+    unsigned long noiseFrames = wg.getNoiseFrameCount();
+    unsigned long newGlitches = glitches - lastGlitchCount;
+    unsigned long newNoiseFrames = noiseFrames - lastNoiseFrameCount;
+    if (newGlitches > 0 || newNoiseFrames > 0 || keypadUnknownCount > 0) {
+      Particle.publish("keypad_noise", String::format("glitches=%lu frames=%lu unknown=%lu last=%lu",
+        newGlitches, newNoiseFrames, keypadUnknownCount, keypadUnknownLast));
+    }
+    lastGlitchCount = glitches;
+    lastNoiseFrameCount = noiseFrames;
+    keypadUnknownCount = 0;
     lastpub = curtime;
   }
   
@@ -488,8 +549,10 @@ void loop() {
           keypadLen = 0;
           keypadBuf[0] = '\0';
         } else if (code != KEYPAD_IGNORE_KEY) {
-          //unexpected key value - publish it so the correct # code can be identified
-          Particle.publish("keypad_unknown", String(code));
+          //unexpected key value (noise that got past the filters) - count it and
+          //report in the 5 minute heartbeat instead of publishing every one
+          keypadUnknownCount++;
+          keypadUnknownLast = code;
         }
         //* key is ignored
       } else {
